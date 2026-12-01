@@ -482,6 +482,7 @@ test("PreviewPlayer MIDI Out sends MMT-8/HR-16 messages, navigates steps, and fl
 
   player.stop();
   assert.equal(player.playing, false);
+  assert.ok(sent.some((m) => m.bytes[0] === 0xb4 && m.bytes[1] === 64 && m.bytes[2] === 0), "Sustain Off CC 64 sent on stop");
   assert.ok(sent.some((m) => m.bytes[0] === 0xb4 && m.bytes[1] === 123 && m.bytes[2] === 0), "All Notes Off CC 123 sent on stop");
 
   // HR-16 header note extraction
@@ -490,6 +491,46 @@ test("PreviewPlayer MIDI Out sends MMT-8/HR-16 messages, navigates steps, and fl
   const notes = getHr16MidiNotes(hrHdr);
   assert.equal(notes[0], 35);
   assert.equal(notes[1], 38);
+});
+
+test("PreviewPlayer delayed safety sweep silences lookahead-queued MIDI notes after stop", async () => {
+  const sent = [];
+  const mockOut = {
+    name: "NoClear MIDI Out",
+    open: () => Promise.resolve(),
+    send: (bytes, ts) => sent.push({ bytes: [...bytes], ts, wallMs: performance.now() }),
+    // Simulate Chrome/Linux ALSA where clear() does not cancel queued future messages
+    clear: () => {},
+  };
+
+  const player = new PreviewPlayer();
+  player.setOutputMode("midi");
+  player.setMidiOutput(mockOut);
+
+  const parts = new Array(100).fill(null);
+  parts[0] = {
+    raw: makeMmt8PartRaw("SHORT", 1, [1, 0, 0, 0, 0, 0, 0, 0], {
+      1: [{ tick: 0, kind: "note", note: 60, vel: 100, ch: 0, dur: 4 }], // very short note whose Note Off is also in lookahead!
+    }),
+  };
+  const part = parseMmt8Image(
+    buildMmt8Image({ header: new Uint8Array(0x200), parts, songs: new Array(100).fill(null) })
+  ).parts[0];
+
+  player.playMmt8Part(part, { tempo: 120, label: "P00" });
+  const noteOn = sent.find((m) => m.bytes[0] === 0x90 && m.bytes[1] === 60);
+  assert.ok(noteOn && noteOn.ts > performance.now(), "Note On scheduled in lookahead window");
+
+  player.stop();
+  const immediateOffs = sent.filter((m) => m.bytes[0] === 0x80 && m.bytes[1] === 60 && m.ts === undefined);
+  assert.equal(immediateOffs.length, 1, "Immediate explicit Note Off sent even though future Note Off was queued");
+
+  // Wait for delayed safety sweep (after the queued Note On timestamp)
+  await new Promise((r) => setTimeout(r, 90));
+  const afterSweepOffs = sent.filter(
+    (m) => m.bytes[0] === 0x80 && m.bytes[1] === 60 && m.ts === undefined && m.wallMs > noteOn.ts
+  );
+  assert.ok(afterSweepOffs.length >= 1, "Safety Note Off sweep fired after queued Note On timestamp");
 });
 
 test("WorkspaceStore.optimizeUnits deduplicates MMT-8 parts and HR-16 patterns and updates song refs", () => {

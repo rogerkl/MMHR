@@ -41,8 +41,10 @@ export class PreviewPlayer {
     // Output mode: "audio" | "midi" | "both"
     this.outputMode = "audio";
     this.midiOutput = null;
-    this._activeMidiNotes = new Set();     // `${ch}:${note}`
+    this._playedMidiNotes = new Set();     // every `${ch}:${note}` sent since last flush
     this._touchedMidiChannels = new Set(); // 0..15
+    this._lastMidiSendMs = 0;              // furthest future timestamp passed to output.send()
+    this._flushTimerId = null;
 
     this.timerId = null;
     this.playing = false;
@@ -136,13 +138,14 @@ export class PreviewPlayer {
     if (!this.midiOutput) return;
     try {
       this.midiOutput.send(bytes, timestampMs);
+      if (timestampMs && timestampMs > this._lastMidiSendMs) {
+        this._lastMidiSendMs = timestampMs;
+      }
       const status = bytes[0] & 0xf0;
       const ch = bytes[0] & 0x0f;
       if (status === 0x90 && bytes[2] > 0) {
-        this._activeMidiNotes.add(`${ch}:${bytes[1]}`);
+        this._playedMidiNotes.add(`${ch}:${bytes[1]}`);
         this._touchedMidiChannels.add(ch);
-      } else if (status === 0x80 || (status === 0x90 && bytes[2] === 0)) {
-        this._activeMidiNotes.delete(`${ch}:${bytes[1]}`);
       } else if (status >= 0x80 && status < 0xf0) {
         this._touchedMidiChannels.add(ch);
       }
@@ -151,28 +154,61 @@ export class PreviewPlayer {
     }
   }
 
-  _flushMidiNotes() {
-    if (!this.midiOutput) {
-      this._activeMidiNotes.clear();
-      this._touchedMidiChannels.clear();
-      return;
+  _cancelFlushTimer() {
+    if (this._flushTimerId !== null) {
+      clearTimeout(this._flushTimerId);
+      this._flushTimerId = null;
     }
+  }
+
+  _flushMidiNotes({ scheduleTailSweep = true } = {}) {
+    this._cancelFlushTimer();
+    const out = this.midiOutput;
+    const notes = [...this._playedMidiNotes];
+    const channels = [...this._touchedMidiChannels];
+    const tailMs = this._lastMidiSendMs - performance.now();
+
+    this._playedMidiNotes.clear();
+    this._touchedMidiChannels.clear();
+    this._lastMidiSendMs = 0;
+
+    if (!out || (!notes.length && !channels.length)) return;
+
+    const sendAllOff = () => {
+      try {
+        for (const ch of channels) {
+          out.send([0xb0 | ch, 64, 0]); // Sustain Pedal Off
+        }
+        for (const key of notes) {
+          const [ch, note] = key.split(":").map(Number);
+          out.send([0x80 | ch, note, 0]); // Explicit Note Off
+        }
+        for (const ch of channels) {
+          out.send([0xb0 | ch, 123, 0]); // All Notes Off
+        }
+      } catch {
+        // Ignore if port disconnected
+      }
+    };
+
     try {
-      if (typeof this.midiOutput.clear === "function") {
-        this.midiOutput.clear();
-      }
-      for (const key of this._activeMidiNotes) {
-        const [ch, note] = key.split(":").map(Number);
-        this.midiOutput.send([0x80 | ch, note, 0]);
-      }
-      for (const ch of this._touchedMidiChannels) {
-        this.midiOutput.send([0xb0 | ch, 123, 0]); // All Notes Off
+      if (typeof out.clear === "function") {
+        out.clear();
       }
     } catch {
-      // Ignore if port disconnected
+      // Some browsers/drivers do not support clear()
     }
-    this._activeMidiNotes.clear();
-    this._touchedMidiChannels.clear();
+    sendAllOff();
+
+    // Many Web MIDI backends (e.g. Chrome/Linux ALSA) ignore clear(), so any Note On
+    // already queued within the lookahead window could fire after our immediate flush.
+    // Run a second sweep right after the furthest queued timestamp to guarantee silence.
+    if (scheduleTailSweep && tailMs > 0) {
+      this._flushTimerId = setTimeout(() => {
+        this._flushTimerId = null;
+        if (!this.playing) sendAllOff();
+      }, Math.ceil(tailMs) + 20);
+    }
   }
 
   stop(silent = false) {
@@ -181,7 +217,7 @@ export class PreviewPlayer {
       this.timerId = null;
     }
     this._resetSessionGain();
-    this._flushMidiNotes();
+    this._flushMidiNotes({ scheduleTailSweep: !silent });
     const was = this.playing;
     const hadStep = this.currentSegIdx !== -1;
     this.playing = false;
@@ -220,7 +256,7 @@ export class PreviewPlayer {
     const seg = this.segments[clamped];
 
     this._resetSessionGain();
-    this._flushMidiNotes();
+    this._flushMidiNotes({ scheduleTailSweep: false });
     const nowSec = performance.now() / 1000;
     this.loopStart = nowSec + 0.03 - seg.startSec;
     this._floorSec = seg.startSec;
@@ -436,7 +472,7 @@ export class PreviewPlayer {
     const nowMs = performance.now();
     const nowSec = nowMs / 1000;
     const audioNow = this.ctx ? this.ctx.currentTime : 0;
-    const lookahead = 0.09;
+    const lookahead = 0.045;
 
     while (true) {
       if (this.nextIdx >= this.events.length) {
@@ -508,7 +544,7 @@ export class PreviewPlayer {
       startSeg = idx >= 0 ? idx : 0;
     }
     const startOffset = segments.length ? segments[startSeg].startSec : 0;
-    this.loopStart = performance.now() / 1000 + 0.04 - startOffset;
+    this.loopStart = performance.now() / 1000 + 0.02 - startOffset;
     this._floorSec = startOffset;
 
     let nextIdx = 0;
@@ -524,7 +560,7 @@ export class PreviewPlayer {
     }
 
     this._schedule();
-    this.timerId = setInterval(() => this._schedule(), 25);
+    this.timerId = setInterval(() => this._schedule(), 15);
   }
 
   _collectMmt8TrackEvents(part, trackMask, offsetSec, secPerTick, maxEndSec, out) {
