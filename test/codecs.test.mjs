@@ -533,6 +533,57 @@ test("PreviewPlayer delayed safety sweep silences lookahead-queued MIDI notes af
   assert.ok(afterSweepOffs.length >= 1, "Safety Note Off sweep fired after queued Note On timestamp");
 });
 
+test("PreviewPlayer live mute/unmute tracks while MMT-8 part is playing", async () => {
+  const sent = [];
+  const mockOut = {
+    name: "LiveMute MIDI Out",
+    open: () => Promise.resolve(),
+    send: (bytes, ts) => sent.push({ bytes: [...bytes], ts }),
+    clear: () => {},
+  };
+
+  const player = new PreviewPlayer();
+  player.setOutputMode("midi");
+  player.setMidiOutput(mockOut);
+
+  // Fast 1-beat part (250ms at 240 BPM): Track 1 plays note 60 (Ch 1), Track 2 plays note 67 (Ch 2)
+  const parts = new Array(100).fill(null);
+  parts[0] = {
+    raw: makeMmt8PartRaw("LIVE MUTE", 1, [1, 2, 0, 0, 0, 0, 0, 0], {
+      1: [{ tick: 0, kind: "note", note: 60, vel: 100, ch: 0, dur: 48 }],
+      2: [{ tick: 0, kind: "note", note: 67, vel: 100, ch: 1, dur: 48 }],
+    }),
+  };
+  const part = parseMmt8Image(
+    buildMmt8Image({ header: new Uint8Array(0x200), parts, songs: new Array(100).fill(null) })
+  ).parts[0];
+
+  // Start playing with both T1 and T2 enabled
+  player.playMmt8Part(part, { tempo: 240, trackMask: 0xff, label: "P00" });
+  assert.ok(sent.some((m) => m.bytes[0] === 0x90 && m.bytes[1] === 60), "T1 note 60 sent initially");
+  assert.ok(sent.some((m) => m.bytes[0] === 0x91 && m.bytes[1] === 67), "T2 note 67 sent initially");
+
+  // Mute Track 1 live (keep Track 2 on)
+  sent.length = 0;
+  player.setTrackMask(0xff ^ 0x01);
+  assert.ok(sent.some((m) => m.bytes[0] === 0x80 && m.bytes[1] === 60 && m.ts === undefined), "Immediate Note Off for muted T1");
+  assert.equal(sent.some((m) => m.bytes[0] === 0x81 && m.bytes[1] === 67), false, "T2 is NOT silenced when T1 is muted");
+
+  // Wait one full loop (~280ms at 240 BPM): T2 should trigger again, T1 must NOT trigger Note On
+  sent.length = 0;
+  await new Promise((r) => setTimeout(r, 290));
+  assert.equal(sent.some((m) => m.bytes[0] === 0x90 && m.bytes[1] === 60), false, "Muted T1 stays silent on next loop");
+  assert.ok(sent.some((m) => m.bytes[0] === 0x91 && m.bytes[1] === 67), "Unmuted T2 keeps playing on next loop");
+
+  // Unmute Track 1 live and wait one loop: T1 rejoins without stopping playback
+  sent.length = 0;
+  player.setTrackMask(0xff);
+  await new Promise((r) => setTimeout(r, 290));
+  assert.ok(sent.some((m) => m.bytes[0] === 0x90 && m.bytes[1] === 60), "Unmuted T1 rejoins on next loop");
+
+  player.stop();
+});
+
 test("WorkspaceStore.optimizeUnits deduplicates MMT-8 parts and HR-16 patterns and updates song refs", () => {
   const store = new WorkspaceStore();
 

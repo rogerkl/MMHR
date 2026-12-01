@@ -36,15 +36,21 @@ export class PreviewPlayer {
     this.ctx = null;
     this.noiseBuf = null;
     this.sessionGain = null;
+    this.trackGains = new Map(); // track 1..8 -> GainNode
     this.activeNodes = new Set();
 
     // Output mode: "audio" | "midi" | "both"
     this.outputMode = "audio";
     this.midiOutput = null;
     this._playedMidiNotes = new Set();     // every `${ch}:${note}` sent since last flush
+    this._playedTrackNotes = new Map();    // track (1..8) -> Set<`${ch}:${note}`>
+    this._trackLastSendMs = new Map();     // track (1..8) -> furthest future timestamp
+    this._trackFlushTimers = new Map();    // track (1..8) -> timeoutId
     this._touchedMidiChannels = new Set(); // 0..15
     this._lastMidiSendMs = 0;              // furthest future timestamp passed to output.send()
     this._flushTimerId = null;
+
+    this.liveTrackMask = 0xff; // live mute/unmute mask for MMT-8 part playback (bits 0..7 = T1..T8)
 
     this.timerId = null;
     this.playing = false;
@@ -120,10 +126,17 @@ export class PreviewPlayer {
     }
     this.activeNodes.clear();
 
+    this.trackGains.clear();
     if (this.ctx && this._useAudio()) {
       this.sessionGain = this.ctx.createGain();
       this.sessionGain.gain.value = 1;
       this.sessionGain.connect(this.ctx.destination);
+      for (let t = 1; t <= 8; t++) {
+        const g = this.ctx.createGain();
+        g.gain.value = (this.liveTrackMask >> (t - 1)) & 1 ? 1 : 0;
+        g.connect(this.sessionGain);
+        this.trackGains.set(t, g);
+      }
     } else {
       this.sessionGain = null;
     }
@@ -134,18 +147,31 @@ export class PreviewPlayer {
     node.onended = () => this.activeNodes.delete(node);
   }
 
-  _sendMidi(bytes, timestampMs) {
+  _sendMidi(bytes, timestampMs, track = 0) {
     if (!this.midiOutput) return;
     try {
       this.midiOutput.send(bytes, timestampMs);
       if (timestampMs && timestampMs > this._lastMidiSendMs) {
         this._lastMidiSendMs = timestampMs;
       }
+      if (track >= 1 && track <= 8 && timestampMs) {
+        const prev = this._trackLastSendMs.get(track) || 0;
+        if (timestampMs > prev) this._trackLastSendMs.set(track, timestampMs);
+      }
       const status = bytes[0] & 0xf0;
       const ch = bytes[0] & 0x0f;
       if (status === 0x90 && bytes[2] > 0) {
-        this._playedMidiNotes.add(`${ch}:${bytes[1]}`);
+        const key = `${ch}:${bytes[1]}`;
+        this._playedMidiNotes.add(key);
         this._touchedMidiChannels.add(ch);
+        if (track >= 1 && track <= 8) {
+          let set = this._playedTrackNotes.get(track);
+          if (!set) {
+            set = new Set();
+            this._playedTrackNotes.set(track, set);
+          }
+          set.add(key);
+        }
       } else if (status >= 0x80 && status < 0xf0) {
         this._touchedMidiChannels.add(ch);
       }
@@ -159,6 +185,81 @@ export class PreviewPlayer {
       clearTimeout(this._flushTimerId);
       this._flushTimerId = null;
     }
+    for (const id of this._trackFlushTimers.values()) clearTimeout(id);
+    this._trackFlushTimers.clear();
+  }
+
+  _flushTrackMidiNotes(track) {
+    const prevTimer = this._trackFlushTimers.get(track);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      this._trackFlushTimers.delete(track);
+    }
+    const out = this.midiOutput;
+    const set = this._playedTrackNotes.get(track);
+    const notes = set ? [...set] : [];
+    const tailMs = (this._trackLastSendMs.get(track) || 0) - performance.now();
+    this._playedTrackNotes.delete(track);
+    this._trackLastSendMs.delete(track);
+
+    if (!out || !notes.length) return;
+
+    const sendOff = () => {
+      try {
+        for (const key of notes) {
+          const [ch, note] = key.split(":").map(Number);
+          out.send([0x80 | ch, note, 0]);
+        }
+      } catch {}
+    };
+
+    sendOff();
+    if (tailMs > 0) {
+      const id = setTimeout(() => {
+        this._trackFlushTimers.delete(track);
+        // Only run sweep if track is still muted (or playback stopped)
+        if (!this.playing || !((this.liveTrackMask >> (track - 1)) & 1)) {
+          sendOff();
+        }
+      }, Math.ceil(tailMs) + 20);
+      this._trackFlushTimers.set(track, id);
+    }
+  }
+
+  /**
+   * Live-update the MMT-8 Track 1..8 mute mask while a part is playing.
+   * Newly muted tracks are silenced immediately (Web Audio + MIDI Note Offs) without
+   * interrupting the loop; unmuted tracks rejoin cleanly on their next events.
+   */
+  setTrackMask(mask) {
+    const next = mask & 0xff;
+    const prev = this.liveTrackMask;
+    this.liveTrackMask = next;
+
+    for (let t = 1; t <= 8; t++) {
+      const bit = 1 << (t - 1);
+      const isOn = Boolean(next & bit);
+      const wasOn = Boolean(prev & bit);
+
+      // Update Web Audio per-track gain smoothly
+      const g = this.trackGains.get(t);
+      if (g && this.ctx) {
+        const now = this.ctx.currentTime;
+        g.gain.cancelScheduledValues(now);
+        g.gain.setValueAtTime(g.gain.value, now);
+        g.gain.linearRampToValueAtTime(isOn ? 1 : 0, now + 0.01);
+      }
+
+      if (wasOn && !isOn && this.playing) {
+        this._flushTrackMidiNotes(t);
+      } else if (!wasOn && isOn) {
+        const pending = this._trackFlushTimers.get(t);
+        if (pending !== undefined) {
+          clearTimeout(pending);
+          this._trackFlushTimers.delete(t);
+        }
+      }
+    }
   }
 
   _flushMidiNotes({ scheduleTailSweep = true } = {}) {
@@ -169,6 +270,8 @@ export class PreviewPlayer {
     const tailMs = this._lastMidiSendMs - performance.now();
 
     this._playedMidiNotes.clear();
+    this._playedTrackNotes.clear();
+    this._trackLastSendMs.clear();
     this._touchedMidiChannels.clear();
     this._lastMidiSendMs = 0;
 
@@ -296,12 +399,12 @@ export class PreviewPlayer {
   /**
    * Synthesize a simple polyphonic note for MMT-8 Web Audio preview.
    */
-  _playSynthNote(time, note, velocity, durSec, channel) {
+  _playSynthNote(time, note, velocity, durSec, channel, track = 0) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const outDest = this.sessionGain || ctx.destination;
+    const outDest = (track && this.trackGains.get(track)) || this.sessionGain || ctx.destination;
     if (channel === 9) {
-      this._playGmDrum(time, note, velocity / 127);
+      this._playGmDrum(time, note, velocity / 127, outDest);
       return;
     }
 
@@ -331,22 +434,22 @@ export class PreviewPlayer {
     osc.stop(time + d + 0.08);
   }
 
-  _playGmDrum(time, note, vel) {
-    if (note === 35 || note === 36) this._playHrDrum(time, 0, vel, 0, 0);
-    else if (note === 38 || note === 40 || note === 37) this._playHrDrum(time, 1, vel, 0, 0);
-    else if (note === 42 || note === 44) this._playHrDrum(time, 2, vel, 0, 0);
-    else if (note === 46) this._playHrDrum(time, 4, vel, 0, 0);
-    else if (note === 39) this._playHrDrum(time, 5, vel, 0, 0);
-    else if (note === 49 || note === 57) this._playHrDrum(time, 13, vel, 0, 0);
-    else if (note === 51 || note === 53) this._playHrDrum(time, 12, vel, 0, 0);
-    else if (note >= 41 && note <= 50) this._playHrDrum(time, 9, vel, 0, (note - 45) * 2);
-    else this._playHrDrum(time, 14, vel, 0, 0);
+  _playGmDrum(time, note, vel, destOverride = null) {
+    if (note === 35 || note === 36) this._playHrDrum(time, 0, vel, 0, 0, destOverride);
+    else if (note === 38 || note === 40 || note === 37) this._playHrDrum(time, 1, vel, 0, 0, destOverride);
+    else if (note === 42 || note === 44) this._playHrDrum(time, 2, vel, 0, 0, destOverride);
+    else if (note === 46) this._playHrDrum(time, 4, vel, 0, 0, destOverride);
+    else if (note === 39) this._playHrDrum(time, 5, vel, 0, 0, destOverride);
+    else if (note === 49 || note === 57) this._playHrDrum(time, 13, vel, 0, 0, destOverride);
+    else if (note === 51 || note === 53) this._playHrDrum(time, 12, vel, 0, 0, destOverride);
+    else if (note >= 41 && note <= 50) this._playHrDrum(time, 9, vel, 0, (note - 45) * 2, destOverride);
+    else this._playHrDrum(time, 14, vel, 0, 0, destOverride);
   }
 
-  _playHrDrum(time, drum, gainAmt, pan = 0, tune = 0) {
+  _playHrDrum(time, drum, gainAmt, pan = 0, tune = 0, destOverride = null) {
     const ctx = this.ctx;
     if (!ctx) return;
-    const outDest = this.sessionGain || ctx.destination;
+    const outDest = destOverride || this.sessionGain || ctx.destination;
     const amp = Math.max(0.01, Math.min(1, gainAmt)) * 0.35;
     const pitchMult = Math.pow(2, (tune * 9) / (16 * 12));
 
@@ -493,11 +596,12 @@ export class PreviewPlayer {
       if (whenSec > nowSec + lookahead) break;
       if (whenSec >= nowSec - 0.04) {
         const dt = Math.max(0, whenSec - nowSec);
-        if (ev.audio && this._useAudio()) {
+        const trackEnabled = !ev.track || Boolean((this.liveTrackMask >> (ev.track - 1)) & 1);
+        if (trackEnabled && ev.audio && this._useAudio()) {
           ev.audio(audioNow + dt);
         }
-        if (ev.midi && this._useMidi()) {
-          this._sendMidi(ev.midi, nowMs + dt * 1000);
+        if ((trackEnabled || ev.isNoteOff) && ev.midi && this._useMidi()) {
+          this._sendMidi(ev.midi, nowMs + dt * 1000, ev.track || 0);
         }
       }
       this.nextIdx++;
@@ -511,8 +615,9 @@ export class PreviewPlayer {
     }
   }
 
-  _startTimeline(events, totalSec, label, { loop = true, segments = [], startStepIdx = 0 } = {}) {
+  _startTimeline(events, totalSec, label, { loop = true, segments = [], startStepIdx = 0, trackMask = 0xff } = {}) {
     this.stop(true);
+    this.liveTrackMask = trackMask & 0xff;
     if (totalSec <= 0) {
       if (this.onStepChange) this.onStepChange(null);
       if (this.onStateChange) this.onStateChange(false, "");
@@ -563,10 +668,11 @@ export class PreviewPlayer {
     this.timerId = setInterval(() => this._schedule(), 15);
   }
 
-  _collectMmt8TrackEvents(part, trackMask, offsetSec, secPerTick, maxEndSec, out) {
+  _collectMmt8TrackEvents(part, trackMask, offsetSec, secPerTick, maxEndSec, out, { tagTrack = false } = {}) {
     for (let t = 1; t <= 8; t++) {
       if (!((trackMask >> (t - 1)) & 1)) continue;
       const force = part.channels[t];
+      const trackTag = tagTrack ? t : 0;
       for (const ev of part.tracks[t] || []) {
         const ch = force >= 1 && force <= 16 ? force - 1 : ev.channel;
         const timeSec = offsetSec + ev.tick * secPerTick;
@@ -577,22 +683,25 @@ export class PreviewPlayer {
           out.push({
             timeSec,
             order: 1,
-            audio: (when) => this._playSynthNote(when, ev.note, vel, durSec, ch),
+            track: trackTag,
+            audio: (when) => this._playSynthNote(when, ev.note, vel, durSec, ch, trackTag),
             midi: [0x90 | ch, ev.note & 0x7f, Math.max(1, vel & 0x7f)],
           });
           out.push({
             timeSec: Math.max(timeSec + 0.005, offSec),
             order: 0,
+            track: trackTag,
+            isNoteOff: true,
             midi: [0x80 | ch, ev.note & 0x7f, 0],
           });
         } else if (ev.kind === "cc") {
-          out.push({ timeSec, order: 1, midi: [0xb0 | ch, ev.controller & 0x7f, ev.value & 0x7f] });
+          out.push({ timeSec, order: 1, track: trackTag, midi: [0xb0 | ch, ev.controller & 0x7f, ev.value & 0x7f] });
         } else if (ev.kind === "pc") {
-          out.push({ timeSec, order: 1, midi: [0xc0 | ch, ev.program & 0x7f] });
+          out.push({ timeSec, order: 1, track: trackTag, midi: [0xc0 | ch, ev.program & 0x7f] });
         } else if (ev.kind === "at") {
-          out.push({ timeSec, order: 1, midi: [0xd0 | ch, ev.value & 0x7f] });
+          out.push({ timeSec, order: 1, track: trackTag, midi: [0xd0 | ch, ev.value & 0x7f] });
         } else if (ev.kind === "bend") {
-          out.push({ timeSec, order: 1, midi: [0xe0 | ch, ev.lsb & 0x7f, ev.msb & 0x7f] });
+          out.push({ timeSec, order: 1, track: trackTag, midi: [0xe0 | ch, ev.lsb & 0x7f, ev.msb & 0x7f] });
         }
       }
     }
@@ -602,8 +711,9 @@ export class PreviewPlayer {
     const secPerTick = 60 / (tempo * MMT8_PPQN);
     const totalSec = Math.max(1, part.beats) * (60 / tempo);
     const events = [];
-    this._collectMmt8TrackEvents(part, trackMask, 0, secPerTick, totalSec, events);
-    this._startTimeline(events, totalSec, label, { loop: true });
+    // Always collect all 8 tracks tagged by track number so tracks can be muted/unmuted live!
+    this._collectMmt8TrackEvents(part, 0xff, 0, secPerTick, totalSec, events, { tagTrack: true });
+    this._startTimeline(events, totalSec, label, { loop: true, trackMask });
   }
 
   playMmt8Song(song, parts, label = "Song", { startStepIdx = 0 } = {}) {

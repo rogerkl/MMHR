@@ -350,7 +350,8 @@ function renderUnitsList() {
     row.querySelector(".slot-title").textContent = title;
     row.querySelector(".btn-play").addEventListener("click", (e) => {
       e.stopPropagation();
-      togglePlayUnit(dev, i);
+      const mask = isMmt && sel.kind === "unit" && sel.slot === i ? (ui.inspectView.trackMask ?? 0xff) : 0xff;
+      togglePlayUnit(dev, i, mask);
     });
     row.querySelector(".btn-move").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -527,6 +528,11 @@ function renderDetailPane() {
           renderDetailPane();
         },
         onPlayToggle: (s, mask) => togglePlayUnit("mmt8", s, mask),
+        onTrackMaskChange: (s, mask) => {
+          if (audio.playing && ui.playingKey === `mmt8:unit:${s}`) {
+            audio.setTrackMask(mask);
+          }
+        },
         onExportMidi: (s) => openMidiExportModal("mmt8", s),
         onRename: (s, name) => {
           store.renameMmt8Part(s, name);

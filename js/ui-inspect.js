@@ -55,6 +55,7 @@ export function renderMmt8PartInspector(container, {
   viewState,
   onTempoChange,
   onPlayToggle,
+  onTrackMaskChange,
   onExportMidi,
   onRename,
   onChannelChange,
@@ -177,12 +178,13 @@ export function renderMmt8PartInspector(container, {
       {
         className: `track-toggle ${active ? "on" : "off"} ${evs.length ? "" : "empty"}`,
         style: active ? `border-color:${color};` : "",
-        title: `Toggle Track ${t} visibility & preview`,
+        title: `Mute/unmute Track ${t} (works live during playback)`,
         onClick: () => {
           viewState.trackMask = trackMask ^ (1 << (t - 1));
+          if (onTrackMaskChange) onTrackMaskChange(slot, viewState.trackMask);
           renderMmt8PartInspector(container, {
             slot, part, usage, previewTempo, isPlaying, viewState,
-            onTempoChange, onPlayToggle, onExportMidi, onRename, onChannelChange,
+            onTempoChange, onPlayToggle, onTrackMaskChange, onExportMidi, onRename, onChannelChange,
             onMoveToSlot, onDuplicate, onDelete, onJumpToSong,
           });
         },
@@ -210,7 +212,7 @@ export function renderMmt8PartInspector(container, {
         viewState.partTab = "pianoroll";
         renderMmt8PartInspector(container, {
           slot, part, usage, previewTempo, isPlaying, viewState,
-          onTempoChange, onPlayToggle, onExportMidi, onRename, onChannelChange,
+          onTempoChange, onPlayToggle, onTrackMaskChange, onExportMidi, onRename, onChannelChange,
           onMoveToSlot, onDuplicate, onDelete, onJumpToSong,
         });
       },
@@ -222,7 +224,7 @@ export function renderMmt8PartInspector(container, {
         viewState.partTab = "events";
         renderMmt8PartInspector(container, {
           slot, part, usage, previewTempo, isPlaying, viewState,
-          onTempoChange, onPlayToggle, onExportMidi, onRename, onChannelChange,
+          onTempoChange, onPlayToggle, onTrackMaskChange, onExportMidi, onRename, onChannelChange,
           onMoveToSlot, onDuplicate, onDelete, onJumpToSong,
         });
       },
@@ -233,9 +235,10 @@ export function renderMmt8PartInspector(container, {
       textContent: "All Tracks",
       onClick: () => {
         viewState.trackMask = 0xff;
+        if (onTrackMaskChange) onTrackMaskChange(slot, viewState.trackMask);
         renderMmt8PartInspector(container, {
           slot, part, usage, previewTempo, isPlaying, viewState,
-          onTempoChange, onPlayToggle, onExportMidi, onRename, onChannelChange,
+          onTempoChange, onPlayToggle, onTrackMaskChange, onExportMidi, onRename, onChannelChange,
           onMoveToSlot, onDuplicate, onDelete, onJumpToSong,
         });
       },
