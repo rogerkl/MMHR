@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MMHR — Alesis MMT-8 &amp; HR-16 Bank Organizer</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <div class="drop-title">Drop <strong>.syx</strong> or cassette <strong>.wav</strong> file(s)</div>
+      <div class="drop-sub">Alesis MMT-8 and HR-16 / HR-16:B SysEx dumps &amp; tape recordings are auto-detected</div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">MMHR</span>
+      <span class="brand-sub">Alesis MMT-8 &amp; HR-16 Organizer</span>
+    </div>
+
+    <div class="device-tabs" role="tablist">
+      <button id="tabMmt8" class="device-tab active" role="tab" aria-selected="true">
+        <span class="tab-name">MMT-8</span>
+        <span id="badgeMmt8" class="tab-badge">0p · 0s</span>
+      </button>
+      <button id="tabHr16" class="device-tab" role="tab" aria-selected="false">
+        <span class="tab-name">HR-16</span>
+        <span id="badgeHr16" class="tab-badge">0p · 0s</span>
+      </button>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnOpenSyx" class="btn btn-primary" title="Open .syx SysEx dumps or cassette tape .wav recordings (or drag &amp; drop anywhere)">Open .syx / .wav</button>
+      <input type="file" id="fileInput" accept=".syx,.SYX,.wav,.WAV,audio/wav,audio/*,application/octet-stream" multiple hidden>
+      <button id="btnMidi" class="btn" title="Receive or Send SysEx dumps via Web MIDI">
+        <span id="midiDot" class="status-dot"></span>MIDI I/O
+      </button>
+      <button id="btnSaveSyx" class="btn btn-accent" title="Export active bank as a .syx file">Save .syx</button>
+      <div class="btn-group">
+        <button id="btnUndo" class="btn" title="Undo (Ctrl+Z)" disabled>↶</button>
+        <button id="btnRedo" class="btn" title="Redo (Ctrl+Y)" disabled>↷</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="status-strip">
+    <div class="strip-left">
+      <span id="bankTitle" class="bank-title">Untitled MMT-8 Bank</span>
+      <span id="headerBadge" class="hdr-badge warn" title="System header status">Default header</span>
+      <div class="mem-meter" title="Alesis hardware RAM usage">
+        <div class="mem-bar"><div id="memFill" class="mem-fill" style="width:0%"></div></div>
+        <span id="memText" class="mono mem-text">0 / 64,256 B</span>
+      </div>
+    </div>
+
+    <div class="strip-right">
+      <label class="toggle-chip" title="Automatically rewrite song step references when moving, swapping, compacting, or sorting parts/patterns">
+        <input type="checkbox" id="chkAutoFix" checked>
+        <span>Auto-update songs on renumber</span>
+      </label>
+      <label class="play-out-chip" id="playOutChip" title="Preview playback output">
+        <span>Play:</span>
+        <select id="selPlayOut" class="mini-sel">
+          <option value="audio">Web Audio</option>
+          <option value="midi">MIDI Out</option>
+          <option value="both">Audio + MIDI</option>
+        </select>
+      </label>
+      <div id="audioTransport" class="audio-transport hidden">
+        <button id="btnPrevStep" class="btn btn-sm" title="Previous song step (←)">⏮</button>
+        <button id="btnStopAudio" class="btn btn-danger btn-sm" title="Stop audio preview (Space)">■ Stop</button>
+        <button id="btnNextStep" class="btn btn-sm" title="Next song step (→)">⏭</button>
+        <span id="nowPlayingText" class="now-playing-text mono"></span>
+      </div>
+      <button id="btnSources" class="btn btn-sm" title="Open Source Dumps drawer to combine parts/patterns/songs from multiple dumps">
+        Sources (<span id="sourceCount">0</span>)
+      </button>
+      <button id="btnClearBank" class="btn btn-sm btn-ghost-danger" title="Clear all slots in the current bank">Clear</button>
+    </div>
+  </section>
+
+  <main id="workspace" class="workspace">
+    <!-- Column 1: Parts / Patterns -->
+    <section class="col col-units">
+      <div class="col-header">
+        <h2 id="unitsHeading">Parts <span id="unitsCount" class="count-pill">0</span></h2>
+        <div class="col-tools">
+          <button id="btnOptimizeUnits" class="btn btn-sm" title="Find duplicate parts/patterns by content, keep one copy, and update song references">Optimize</button>
+          <button id="btnCompactUnits" class="btn btn-sm" title="Pack into slots 00..N-1 removing gaps">Compact</button>
+          <select id="selSortUnits" class="mini-sel" title="Sort occupied slots">
+            <option value="">Sort…</option>
+            <option value="songOrder">By Song Order</option>
+            <option value="name">By Name / Label</option>
+            <option value="beats">By Length (Beats)</option>
+            <option value="events">By Events / Hits</option>
+          </select>
+          <button id="btnPruneUnused" class="btn btn-sm btn-ghost-danger" title="Delete all parts/patterns not referenced by any song">Prune</button>
+        </div>
+      </div>
+
+      <div class="col-filter-bar">
+        <input type="search" id="unitSearch" class="search-input" placeholder="Filter by slot or name…">
+        <select id="unitFilter" class="mini-sel">
+          <option value="all">Occupied</option>
+          <option value="used">Used in songs</option>
+          <option value="unused">Unused</option>
+          <option value="slots">All 00–99</option>
+        </select>
+      </div>
+
+      <div id="unitsList" class="slot-list" role="listbox"></div>
+    </section>
+
+    <!-- Column 2: Songs -->
+    <section class="col col-songs">
+      <div class="col-header">
+        <h2>Songs <span id="songsCount" class="count-pill">0</span></h2>
+        <div class="col-tools">
+          <button id="btnNewSong" class="btn btn-sm btn-accent">+ New</button>
+          <button id="btnCompactSongs" class="btn btn-sm" title="Pack songs into 00..M-1">Compact</button>
+          <label class="inline-check small" title="Show empty song slots 00–99">
+            <input type="checkbox" id="chkEmptySongs">
+            <span>00–99</span>
+          </label>
+        </div>
+      </div>
+      <div id="songsList" class="slot-list" role="listbox"></div>
+    </section>
+
+    <!-- Column 3: Inspector / Song Editor -->
+    <section class="col col-detail">
+      <div id="detailPane" class="detail-pane"></div>
+    </section>
+
+    <!-- Optional Slide-in Column 4: Source Dumps / Combine Library -->
+    <aside id="sourcesDrawer" class="col col-sources hidden">
+      <div class="col-header">
+        <h2>Source Dumps</h2>
+        <div class="col-tools">
+          <button id="btnAddSource" class="btn btn-sm btn-primary">+ Load .syx / .wav</button>
+          <input type="file" id="sourceFileInput" accept=".syx,.SYX,.wav,.WAV,audio/wav,audio/*,application/octet-stream" multiple hidden>
+          <button id="btnCloseSources" class="icon-btn" title="Close Sources panel">×</button>
+        </div>
+      </div>
+      <div class="source-options">
+        <label class="inline-check small" title="When importing a song + its parts/patterns, reuse an existing slot in your workspace if it contains identical bytes">
+          <input type="checkbox" id="chkReuseIdentical" checked>
+          <span>Reuse identical parts/patterns on song import</span>
+        </label>
+      </div>
+      <div id="sourcesList" class="sources-list"></div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Move to Slot 00..99 Modal -->
+  <dialog id="slotModal" class="modal">
+    <div class="modal-head">
+      <h3 id="slotModalTitle">Move to Slot</h3>
+      <button class="icon-btn" data-close-modal="slotModal">×</button>
+    </div>
+    <p id="slotModalHint" class="modal-hint">Click any slot 00–99. Occupied slots will swap.</p>
+    <div id="slotGrid" class="slot-grid"></div>
+  </dialog>
+
+  <!-- Compact with Offset Modal -->
+  <dialog id="compactModal" class="modal modal-sm">
+    <form id="compactForm" method="dialog">
+      <div class="modal-head">
+        <h3 id="compactModalTitle">Compact Slots</h3>
+        <button type="button" class="icon-btn" data-close-modal="compactModal">×</button>
+      </div>
+      <div class="field">
+        <label for="compactOffsetInput">Start at slot offset (00–99)</label>
+        <div class="row">
+          <input type="number" id="compactOffsetInput" class="mini-num" min="0" max="99" value="0">
+          <div class="preset-chips">
+            <button type="button" class="btn btn-sm" data-compact-preset="0">00</button>
+            <button type="button" class="btn btn-sm" data-compact-preset="10">10</button>
+            <button type="button" class="btn btn-sm" data-compact-preset="20">20</button>
+            <button type="button" class="btn btn-sm" data-compact-preset="30">30</button>
+            <button type="button" class="btn btn-sm" data-compact-preset="50">50</button>
+          </div>
+        </div>
+      </div>
+      <p id="compactPreview" class="modal-hint compact-preview"></p>
+      <div class="row modal-footer">
+        <button type="button" class="btn" data-close-modal="compactModal">Cancel</button>
+        <button type="submit" id="btnCompactConfirm" class="btn btn-primary">Compact</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Export Part / Pattern as MIDI File Modal -->
+  <dialog id="midiExportModal" class="modal">
+    <form id="midiExportForm" method="dialog">
+      <div class="modal-head">
+        <h3 id="midiExportTitle">Export MIDI File</h3>
+        <button type="button" class="icon-btn" data-close-modal="midiExportModal">×</button>
+      </div>
+
+      <div class="field">
+        <label for="midiExportTempo">Tempo (BPM)</label>
+        <input type="number" id="midiExportTempo" class="mini-num" min="20" max="250" value="120">
+      </div>
+
+      <!-- MMT-8 options -->
+      <div id="midiExportMmt8Opts" class="export-section">
+        <div class="row space-between">
+          <label class="section-label">MIDI Channels to include</label>
+          <div class="row">
+            <button type="button" id="btnExpChanAll" class="btn btn-sm">All</button>
+            <button type="button" id="btnExpChanNone" class="btn btn-sm">None</button>
+          </div>
+        </div>
+        <div id="midiExportChanGrid" class="chan-chip-grid"></div>
+        <label id="midiExportSyxWrap" class="inline-check">
+          <input type="checkbox" id="chkExpSysEx" checked>
+          <span id="lblExpSysEx">Include embedded SysEx events</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="chkExpVisibleTracks">
+          <span>Only include currently visible Tracks (T1–T8)</span>
+        </label>
+      </div>
+
+      <!-- HR-16 options -->
+      <div id="midiExportHr16Opts" class="export-section hidden">
+        <div class="row">
+          <div class="field">
+            <label for="midiExportHrChan">Output MIDI Channel</label>
+            <select id="midiExportHrChan"></select>
+          </div>
+          <div class="field" style="flex:1">
+            <label for="midiExportHrNoteMap">Drum MIDI Notes</label>
+            <select id="midiExportHrNoteMap">
+              <option value="header">Dump header MIDI notes</option>
+              <option value="gm">General MIDI (by voice)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row space-between">
+          <label class="section-label">Drums to include</label>
+          <div class="row">
+            <button type="button" id="btnExpDrumAll" class="btn btn-sm">All</button>
+            <button type="button" id="btnExpDrumNone" class="btn btn-sm">None</button>
+          </div>
+        </div>
+        <div id="midiExportDrumGrid" class="chan-chip-grid"></div>
+      </div>
+
+      <p id="midiExportSummary" class="modal-hint compact-preview"></p>
+      <div class="row modal-footer">
+        <button type="button" class="btn" data-close-modal="midiExportModal">Cancel</button>
+        <button type="submit" id="btnMidiExportConfirm" class="btn btn-primary">Download .mid</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Tape Decode Report Modal (shown when a tape read has warnings or lost records) -->
+  <dialog id="tapeReportModal" class="modal">
+    <div class="modal-head">
+      <h3 id="tapeReportTitle">Cassette Tape Read Report</h3>
+      <button class="icon-btn" data-close-modal="tapeReportModal">×</button>
+    </div>
+    <pre id="tapeReportBody" class="midi-log"></pre>
+    <div class="row modal-footer">
+      <button type="button" id="btnTapeSaveSyx" class="btn">Save Decoded .syx</button>
+      <button type="button" class="btn btn-primary" data-close-modal="tapeReportModal">Close</button>
+    </div>
+  </dialog>
+
+  <!-- Web MIDI Send / Receive Modal -->
+  <dialog id="midiModal" class="modal modal-wide">
+    <div class="modal-head">
+      <h3>Web MIDI SysEx I/O</h3>
+      <button class="icon-btn" data-close-modal="midiModal">×</button>
+    </div>
+    <div id="midiError" class="warn-banner hidden"></div>
+
+    <div class="midi-columns">
+      <div class="midi-box">
+        <h4>Receive Dump from Machine</h4>
+        <div class="field">
+          <label for="midiInSel">MIDI Input Port</label>
+          <select id="midiInSel"></select>
+        </div>
+        <div class="row">
+          <button id="btnRxStart" class="btn btn-primary">Start Listening</button>
+          <button id="btnRxStop" class="btn" disabled>Stop</button>
+        </div>
+        <div id="midiRxStatus" class="hint-line">Not listening. Start listening, then trigger the SysEx dump on your MMT-8 or HR-16.</div>
+        <div class="midi-hr-helpers">
+          <div class="hint-line"><strong>HR-16 remote commands</strong> (requires MIDI Out connected &amp; SysEx enabled):</div>
+          <div class="row">
+            <button id="btnHrRequest" class="btn btn-sm">Request HR-16 Dump</button>
+            <button id="btnHrTest" class="btn btn-sm">HR-16 MIDI Test</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="midi-box">
+        <h4>Send Active Bank to Machine</h4>
+        <div class="field">
+          <label for="midiOutSel">MIDI Output Port</label>
+          <select id="midiOutSel"></select>
+        </div>
+        <div class="field">
+          <label class="inline-check">
+            <input type="checkbox" id="chkMidiWire" checked>
+            <span>Wait for DIN MIDI speed (31250 baud ≈ 0.32 ms/byte)</span>
+          </label>
+        </div>
+        <div class="row">
+          <button id="btnMidiSend" class="btn btn-accent">Send Active Bank</button>
+          <button id="btnMidiAbort" class="btn btn-danger" disabled>Abort</button>
+        </div>
+        <progress id="midiProgress" class="midi-progress" value="0" max="1"></progress>
+        <div id="midiSendStatus" class="hint-line"></div>
+      </div>
+    </div>
+
+    <div class="midi-log-box">
+      <div class="row space-between">
+        <span class="hint-line">MIDI Activity Log</span>
+        <button id="btnClearLog" class="btn btn-sm">Clear Log</button>
+      </div>
+      <pre id="midiLog" class="midi-log"></pre>
+    </div>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
